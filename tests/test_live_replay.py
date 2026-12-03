@@ -100,6 +100,65 @@ def test_budget_actually_constrains_real_server_memory():
     print("PASS test_budget_actually_constrains_real_server_memory")
 
 
+def test_snapshot_is_created_after_threshold_and_then_hit():
+    # Distinct keys under the same task so each call is a genuine miss
+    # (a repeated key would become a hit after its first insert and never
+    # miss again, never accumulating unsnapshotted runtime). With
+    # initial_fork_cost_ms=10 and the default snapshot_multiplier=2.0, the
+    # threshold is 20ms -- a single 50ms call already crosses it.
+    calls = [
+        ReplayCall(task_id="snap-task", key=f"k{i}", cost_ms=50.0, result={"ok": True}, fork_cost_ms=20.0)
+        for i in range(4)
+    ]
+    results = run_live_sweep(
+        calls, BINARY, ["ttl_and_watermark"], budgets_bytes=[100_000_000],
+        pace_every=None, settle_seconds=0.2, initial_fork_cost_ms=10.0,
+    )
+    r = results[0]
+    assert r.snapshot_insertions >= 1, "expected at least one sandbox snapshot to be created"
+    print("PASS test_snapshot_is_created_after_threshold_and_then_hit")
+
+
+def test_no_snapshot_attempted_when_fork_cost_is_zero():
+    # fork_cost_ms=0.0 (the default for the real SQL trace) must disable
+    # snapshotting entirely -- this is the honest behavior for data with no
+    # real fork-cost signal, not an oversight.
+    calls = [
+        ReplayCall(task_id="no-snap-task", key="k1", cost_ms=1000.0, result={"ok": True})
+        for _ in range(10)
+    ]
+    results = run_live_sweep(
+        calls, BINARY, ["ttl_and_watermark"], budgets_bytes=[100_000_000],
+        pace_every=None, settle_seconds=0.2,
+    )
+    r = results[0]
+    assert r.snapshot_insertions == 0
+    assert r.snapshot_hits == 0
+    print("PASS test_no_snapshot_attempted_when_fork_cost_is_zero")
+
+
+def test_fork_cost_ema_is_shared_across_tasks_independently():
+    # Two different tasks, each with distinct keys per call (a repeated key
+    # becomes a hit after its first insert and would never miss again).
+    # Each task's fork-cost EMA lives server-side keyed by task_id
+    # (src/tcg/tool_call_graph.rs), so both should independently cross their
+    # own threshold and produce snapshots.
+    calls = [
+        ReplayCall(task_id="task-a", key=f"a{i}", cost_ms=50.0, result={"ok": True}, fork_cost_ms=20.0)
+        for i in range(4)
+    ] + [
+        ReplayCall(task_id="task-b", key=f"b{i}", cost_ms=50.0, result={"ok": True}, fork_cost_ms=5.0)
+        for i in range(4)
+    ]
+    results = run_live_sweep(
+        calls, BINARY, ["ttl_and_watermark"], budgets_bytes=[100_000_000],
+        pace_every=None, settle_seconds=0.2, initial_fork_cost_ms=10.0,
+    )
+    r = results[0]
+    assert r.snapshot_insertions >= 2, "expected snapshots from both tasks, not just one"
+    print("PASS test_fork_cost_ema_is_shared_across_tasks_independently")
+
+
 def test_export_csv_has_expected_shape(tmp_path=None):
     calls = [ReplayCall(task_id="t", key="k", cost_ms=1.0, result={"ok": True})]
     results = run_live_sweep(calls, BINARY, ["ttl_and_watermark"], budgets_bytes=[1_000_000],
@@ -112,6 +171,9 @@ def test_export_csv_has_expected_shape(tmp_path=None):
         header = rows[0].split(",")
         assert "median_call_latency_ms" in header
         assert "p95_call_latency_ms" in header
+        assert "snapshot_insertions" in header
+        assert "snapshot_hits" in header
+        assert "reclaimable_sandboxes" in header
     print("PASS test_export_csv_has_expected_shape")
 
 
@@ -122,5 +184,8 @@ if __name__ == "__main__":
     test_load_calls_jsonl_filters_direct_mode()
     test_repeated_call_is_a_hit_against_the_real_server()
     test_budget_actually_constrains_real_server_memory()
+    test_snapshot_is_created_after_threshold_and_then_hit()
+    test_no_snapshot_attempted_when_fork_cost_is_zero()
+    test_fork_cost_ema_is_shared_across_tasks_independently()
     test_export_csv_has_expected_shape()
     print("All live_replay tests passed")

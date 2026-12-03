@@ -39,6 +39,7 @@ import math
 import statistics
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,12 @@ class ReplayCall:
     key: str
     cost_ms: float
     result: Any
+    # Cost to snapshot/restore a sandbox at this call, if one existed. 0.0
+    # means "don't attempt snapshotting for this call" -- the real SQL trace
+    # has no such data (every call is a stateless SQL read with nothing to
+    # snapshot), so this stays 0.0 unless a loader or --fork-cost-multiplier
+    # synthesizes it. See load_calls_jsonl's fork_cost_multiplier argument.
+    fork_cost_ms: float = 0.0
 
 
 def _key(parameters: dict) -> str:
@@ -71,8 +78,16 @@ def _key(parameters: dict) -> str:
     ).hexdigest()
 
 
-def load_trace(trace_dir: Path) -> list[ReplayCall]:
-    """Loads the raw veRL rollout trace (events-*.jsonl, event=='tool')."""
+def load_trace(trace_dir: Path, fork_cost_multiplier: float = 0.0) -> list[ReplayCall]:
+    """Loads the raw veRL rollout trace (events-*.jsonl, event=='tool').
+
+    fork_cost_multiplier synthesizes fork_cost_ms = cost_ms * multiplier for
+    every call, since this trace has no real fork-cost data (every SQL call
+    is a stateless read -- nothing is ever snapshotted in reality). 0.0
+    (default) disables snapshot attempts entirely, which is the honest
+    setting for this trace; pass a multiplier only to exercise the
+    snapshot/fork code path synthetically, same caveat as the CPU
+    simulator's generate_synthetic fork_cost_multiplier."""
     records = []
     for f in sorted(trace_dir.glob("events-*.jsonl")):
         for line in f.read_text().splitlines():
@@ -89,18 +104,25 @@ def load_trace(trace_dir: Path) -> list[ReplayCall]:
             key=_key(r["arguments"]),
             cost_ms=r.get("execution_ms", 0.0),
             result=r.get("result"),
+            fork_cost_ms=r.get("execution_ms", 0.0) * fork_cost_multiplier,
         )
         for r in records
     ]
 
 
-def load_calls_jsonl(calls_jsonl: Path, mode: str = "direct") -> list[ReplayCall]:
+def load_calls_jsonl(
+    calls_jsonl: Path, mode: str = "direct", fork_cost_multiplier: float = 0.0
+) -> list[ReplayCall]:
     """Loads scripts/replay_cache.py's calls.jsonl output — the only real
     multi-call trace currently available (runs/cache-replay/.../calls.jsonl,
     1440 rows, 20 reps x 24 calls x 3 modes). Only one mode's rows are used
     per call (default 'direct', the uncached ground-truth cost), since this
     harness drives its own fresh server and decides admission/eviction itself
-    rather than replaying someone else's cache decisions."""
+    rather than replaying someone else's cache decisions.
+
+    fork_cost_multiplier: see load_trace's docstring -- same synthetic caveat,
+    same default of 0.0 (no snapshot attempts) since this trace has no real
+    fork-cost data either."""
     records = [json.loads(line) for line in calls_jsonl.read_text().splitlines() if line.strip()]
     records = [r for r in records if r.get("mode") == mode]
     records.sort(key=lambda r: (r["repetition"], r["call_index"]))
@@ -110,6 +132,7 @@ def load_calls_jsonl(calls_jsonl: Path, mode: str = "direct") -> list[ReplayCall
             key=_key(r["arguments"]),
             cost_ms=r["elapsed_ms"],
             result=r.get("result"),
+            fork_cost_ms=r["elapsed_ms"] * fork_cost_multiplier,
         )
         for r in records
     ]
@@ -186,6 +209,13 @@ class LiveRunResult:
     # live server — distinct from time_saved_ms, which comes from the
     # trace's recorded tool cost, not from measuring this network call.
     call_latencies_ms: list[float] = field(default_factory=list)
+    # Real sandbox/snapshot lifecycle against the live server: a snapshot
+    # was created (insert with sandbox_id), a find returned one via
+    # longest-prefix match (snapshot_id is not None), and sandboxes the
+    # server reports as zero-ref and reclaimable after replay.
+    snapshot_insertions: int = 0
+    snapshot_hits: int = 0
+    reclaimable_sandboxes: int = 0
 
     @property
     def hit_rate(self) -> float:
@@ -218,6 +248,8 @@ async def _replay(
     settle_seconds: float = 0.0,
     pace_every: int | None = None,
     pace_seconds: float = 5.5,
+    snapshot_multiplier: float = 2.0,
+    initial_fork_cost_ms: float = 1000.0,
 ) -> LiveRunResult:
     """cache_policy_enforcer's eviction loop ticks every 5s in the background
     (src/cache_policy_enforcer.rs), not synchronously on insert. A replay that
@@ -225,22 +257,67 @@ async def _replay(
     budget would silently have no effect on which calls are hits vs misses.
     pace_every/pace_seconds pause every N calls for just over one tick, so
     eviction actually interleaves with the replay instead of only being
-    checked once at the very end."""
+    checked once at the very end.
+
+    Snapshot decision mirrors tvclient/snapshot_policy.py's SnapshotPolicy
+    exactly: a snapshot pays off once its replay cost exceeds
+    snapshot_multiplier x the task's fork-cost estimate. The one difference
+    from a value cache is that the fork-cost estimate is the server's own
+    EMA (ReportForkCost/GetForkCost, src/tcg/tool_call_graph.rs's
+    record_fork_cost), fetched lazily and refreshed after every report --
+    same "ask the server, don't keep your own copy" design the real client
+    uses, since the EMA is meant to be shared across workers.
+
+    unsnapshotted_runtime_ms accumulates per task_id, not per exact call --
+    same as SnapshotPolicy.unsnapshotted_runtime, a single running total per
+    rollout that resets on any snapshot, not a per-node counter. A per-node
+    counter would never cross its threshold on a flat trace, since a
+    repeated exact call becomes a hit (not a miss) the moment it's cached."""
     result = LiveRunResult(policy_name=policy_name, budget_bytes=budget_bytes)
+    unsnapshotted_runtime_ms: dict[str, float] = {}
+    fork_cost_estimate_ms: dict[str, float] = {}
+
+    async def fork_cost_estimate(task_id: str) -> float:
+        if task_id not in fork_cost_estimate_ms:
+            response = await client.get_fork_cost(task_id)
+            fork_cost_estimate_ms[task_id] = float(response["fork_cost_ms"])
+        return fork_cost_estimate_ms[task_id] or initial_fork_cost_ms
+
     async with AsyncPersistentCacheClient(host=HOST, port=PORT, retries=5) as client:
         for i, call in enumerate(calls, start=1):
             start = time.perf_counter()
             found = await client.find(call.task_id, [call.key])
             if found["type"] == "error":
                 raise RuntimeError(found["message"])
+
+            if found["sandbox_id"] is not None:
+                result.snapshot_hits += 1
+                # find() increments the ref count server-side on any sandbox
+                # match (hit or longest-prefix-match miss); release it once
+                # done, same as a rollout finishing with its forked sandbox.
+                await client.unref_sandbox(call.task_id, found["sandbox_id"])
+
             if found["value"] is not None:
                 result.hits += 1
                 result.time_saved_ms += call.cost_ms
                 result.call_latencies_ms.append((time.perf_counter() - start) * 1000)
                 continue
+
             result.misses += 1
             value = json.dumps({"key": call.key, "task_id": call.task_id, "result": call.result})
-            await client.insert(call.task_id, [call.key], value, None, runtime=math.ceil(call.cost_ms))
+            sandbox_id = None
+            if call.fork_cost_ms > 0:
+                unsnapshotted_runtime_ms[call.task_id] = (
+                    unsnapshotted_runtime_ms.get(call.task_id, 0.0) + call.cost_ms
+                )
+                threshold = snapshot_multiplier * await fork_cost_estimate(call.task_id)
+                if unsnapshotted_runtime_ms[call.task_id] > threshold:
+                    sandbox_id = uuid.uuid4().hex
+                    unsnapshotted_runtime_ms[call.task_id] = 0.0
+                    result.snapshot_insertions += 1
+                    report = await client.report_fork_cost(call.task_id, math.ceil(call.fork_cost_ms))
+                    fork_cost_estimate_ms[call.task_id] = float(report["fork_cost_ms"])
+            await client.insert(call.task_id, [call.key], value, sandbox_id, runtime=math.ceil(call.cost_ms))
             result.call_latencies_ms.append((time.perf_counter() - start) * 1000)
             if pace_every and i % pace_every == 0:
                 await asyncio.sleep(pace_seconds)
@@ -254,6 +331,10 @@ async def _replay(
             result.final_used_bytes = sum(
                 _sum_size_in_bytes(tcg["root"]) for tcg in cache_dump.values() if "root" in tcg
             )
+
+        drained = await client.drain_reclaimable_sandboxes()
+        if drained["type"] == "reclaimable_sandboxes":
+            result.reclaimable_sandboxes = len(drained["sandboxes"])
     return result
 
 
@@ -266,6 +347,8 @@ def run_live_sweep(
     pace_every: int | None = None,
     pace_seconds: float = 5.5,
     settle_seconds: float = 5.5,
+    snapshot_multiplier: float = 2.0,
+    initial_fork_cost_ms: float = 1000.0,
 ) -> list[LiveRunResult]:
     """Regardless of which policy name is passed, this drives the real server
     the same way — budget and policy are just CLI flags to the same binary.
@@ -281,6 +364,8 @@ def run_live_sweep(
                     calls, policy, budget_bytes,
                     settle_seconds=settle_seconds,
                     pace_every=pace_every, pace_seconds=pace_seconds,
+                    snapshot_multiplier=snapshot_multiplier,
+                    initial_fork_cost_ms=initial_fork_cost_ms,
                 ))
             results.append(result)
     return results
@@ -293,6 +378,7 @@ def export_csv(results: list[LiveRunResult], path: Path, dollars_per_ms: float =
             "policy", "budget_bytes", "hits", "misses", "hit_rate",
             "time_saved_ms", "dollar_saved", "final_used_bytes",
             "median_call_latency_ms", "p95_call_latency_ms",
+            "snapshot_insertions", "snapshot_hits", "reclaimable_sandboxes",
         ])
         for r in results:
             writer.writerow([
@@ -300,6 +386,7 @@ def export_csv(results: list[LiveRunResult], path: Path, dollars_per_ms: float =
                 f"{r.hit_rate:.4f}", f"{r.time_saved_ms:.2f}",
                 f"{r.dollar_saved(dollars_per_ms):.4f}", r.final_used_bytes,
                 f"{r.median_call_latency_ms:.4f}", f"{r.p95_call_latency_ms:.4f}",
+                r.snapshot_insertions, r.snapshot_hits, r.reclaimable_sandboxes,
             ])
 
 
@@ -317,6 +404,12 @@ def main() -> None:
     parser.add_argument("--pace-seconds", type=float, default=5.5)
     parser.add_argument("--settle-seconds", type=float, default=5.5,
                         help="Wait after the last call before reading final size, so eviction gets one last tick")
+    parser.add_argument("--fork-cost-multiplier", type=float, default=0.0,
+                        help="Synthesize fork_cost_ms = cost_ms * multiplier for every call, since the current "
+                             "real traces have no real fork-cost data. 0.0 (default) disables snapshot attempts.")
+    parser.add_argument("--snapshot-multiplier", type=float, default=2.0,
+                        help="Snapshot once un-checkpointed replay cost exceeds this x the fork-cost estimate, "
+                             "matching tvclient/snapshot_policy.py's SNAPSHOT_COST_MULTIPLIER default.")
     parser.add_argument("--out", type=Path, default=Path("runs/live-sweep.csv"))
     args = parser.parse_args()
 
@@ -325,14 +418,18 @@ def main() -> None:
     if bool(args.trace_dir) == bool(args.calls_jsonl):
         raise SystemExit("Pass exactly one of --trace-dir or --calls-jsonl")
 
-    calls = load_trace(args.trace_dir) if args.trace_dir else load_calls_jsonl(args.calls_jsonl)
+    calls = (
+        load_trace(args.trace_dir, fork_cost_multiplier=args.fork_cost_multiplier)
+        if args.trace_dir
+        else load_calls_jsonl(args.calls_jsonl, fork_cost_multiplier=args.fork_cost_multiplier)
+    )
     if not calls:
         raise SystemExit("No tool-call events found in the given trace")
 
     results = run_live_sweep(
         calls, args.binary, args.policies, args.budgets_bytes,
         pace_every=args.pace_every, pace_seconds=args.pace_seconds,
-        settle_seconds=args.settle_seconds,
+        settle_seconds=args.settle_seconds, snapshot_multiplier=args.snapshot_multiplier,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     export_csv(results, args.out, dollars_per_ms=args.dollars_per_ms)
@@ -340,7 +437,10 @@ def main() -> None:
         print(r.policy_name, r.budget_bytes, f"hit_rate={r.hit_rate:.2f}",
               f"time_saved_ms={r.time_saved_ms:.0f}", f"final_used_bytes={r.final_used_bytes}",
               f"median_latency_ms={r.median_call_latency_ms:.3f}",
-              f"p95_latency_ms={r.p95_call_latency_ms:.3f}")
+              f"p95_latency_ms={r.p95_call_latency_ms:.3f}",
+              f"snapshot_insertions={r.snapshot_insertions}",
+              f"snapshot_hits={r.snapshot_hits}",
+              f"reclaimable_sandboxes={r.reclaimable_sandboxes}")
     print(f"Wrote {args.out}")
 
 
