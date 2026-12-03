@@ -36,6 +36,7 @@ import csv
 import hashlib
 import json
 import math
+import statistics
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -168,6 +169,11 @@ class LiveServer:
 # Replay + metrics
 # ---------------------------------------------------------------------------
 
+def _percentile(values: list[float], fraction: float) -> float:
+    ordered = sorted(values)
+    return ordered[math.ceil(len(ordered) * fraction) - 1]
+
+
 @dataclass
 class LiveRunResult:
     policy_name: str
@@ -176,6 +182,10 @@ class LiveRunResult:
     misses: int = 0
     time_saved_ms: float = 0.0
     final_used_bytes: int = 0
+    # Real wall-clock round-trip time of each find/insert call against the
+    # live server — distinct from time_saved_ms, which comes from the
+    # trace's recorded tool cost, not from measuring this network call.
+    call_latencies_ms: list[float] = field(default_factory=list)
 
     @property
     def hit_rate(self) -> float:
@@ -184,6 +194,14 @@ class LiveRunResult:
 
     def dollar_saved(self, dollars_per_ms: float) -> float:
         return self.time_saved_ms * dollars_per_ms
+
+    @property
+    def median_call_latency_ms(self) -> float:
+        return statistics.median(self.call_latencies_ms) if self.call_latencies_ms else 0.0
+
+    @property
+    def p95_call_latency_ms(self) -> float:
+        return _percentile(self.call_latencies_ms, 0.95) if self.call_latencies_ms else 0.0
 
 
 def _sum_size_in_bytes(node: dict) -> int:
@@ -211,16 +229,19 @@ async def _replay(
     result = LiveRunResult(policy_name=policy_name, budget_bytes=budget_bytes)
     async with AsyncPersistentCacheClient(host=HOST, port=PORT, retries=5) as client:
         for i, call in enumerate(calls, start=1):
+            start = time.perf_counter()
             found = await client.find(call.task_id, [call.key])
             if found["type"] == "error":
                 raise RuntimeError(found["message"])
             if found["value"] is not None:
                 result.hits += 1
                 result.time_saved_ms += call.cost_ms
+                result.call_latencies_ms.append((time.perf_counter() - start) * 1000)
                 continue
             result.misses += 1
             value = json.dumps({"key": call.key, "task_id": call.task_id, "result": call.result})
             await client.insert(call.task_id, [call.key], value, None, runtime=math.ceil(call.cost_ms))
+            result.call_latencies_ms.append((time.perf_counter() - start) * 1000)
             if pace_every and i % pace_every == 0:
                 await asyncio.sleep(pace_seconds)
 
@@ -271,12 +292,14 @@ def export_csv(results: list[LiveRunResult], path: Path, dollars_per_ms: float =
         writer.writerow([
             "policy", "budget_bytes", "hits", "misses", "hit_rate",
             "time_saved_ms", "dollar_saved", "final_used_bytes",
+            "median_call_latency_ms", "p95_call_latency_ms",
         ])
         for r in results:
             writer.writerow([
                 r.policy_name, r.budget_bytes, r.hits, r.misses,
                 f"{r.hit_rate:.4f}", f"{r.time_saved_ms:.2f}",
                 f"{r.dollar_saved(dollars_per_ms):.4f}", r.final_used_bytes,
+                f"{r.median_call_latency_ms:.4f}", f"{r.p95_call_latency_ms:.4f}",
             ])
 
 
@@ -315,7 +338,9 @@ def main() -> None:
     export_csv(results, args.out, dollars_per_ms=args.dollars_per_ms)
     for r in results:
         print(r.policy_name, r.budget_bytes, f"hit_rate={r.hit_rate:.2f}",
-              f"time_saved_ms={r.time_saved_ms:.0f}", f"final_used_bytes={r.final_used_bytes}")
+              f"time_saved_ms={r.time_saved_ms:.0f}", f"final_used_bytes={r.final_used_bytes}",
+              f"median_latency_ms={r.median_call_latency_ms:.3f}",
+              f"p95_latency_ms={r.p95_call_latency_ms:.3f}")
     print(f"Wrote {args.out}")
 
 
